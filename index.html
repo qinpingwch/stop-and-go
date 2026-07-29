@@ -1,0 +1,1069 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>走走停停 - Stop & Go</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body {
+  background: #1d2b53;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  font-family: monospace;
+  overflow: hidden;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
+#gameCanvas {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  border: 3px solid #ff004d;
+  box-shadow: 0 0 20px rgba(255, 0, 77, 0.3);
+  width: var(--canvas-size);
+  height: var(--canvas-size);
+  flex-shrink: 0;
+}
+#info {
+  color: #fff1e8;
+  margin-top: 8px;
+  font-size: 12px;
+  text-align: center;
+  opacity: 0.8;
+}
+#touchControls {
+  display: none;
+  width: 100%;
+  max-width: 480px;
+  padding: 10px 16px;
+  padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  justify-content: space-between;
+  align-items: center;
+  flex-shrink: 0;
+  margin-top: auto;
+}
+.touch-side {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.touch-btn {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  border: 2px solid rgba(255,255,255,0.5);
+  background: rgba(255,255,255,0.08);
+  color: #fff1e8;
+  font-size: 20px;
+  font-weight: bold;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.05s;
+}
+.touch-btn.active {
+  background: rgba(255,0,77,0.5);
+  border-color: #ff004d;
+}
+.touch-btn.wide {
+  width: 52px;
+  height: 52px;
+  font-size: 12px;
+  font-weight: bold;
+}
+.touch-btn.jump {
+  width: 60px;
+  height: 60px;
+  font-size: 16px;
+}
+@media (pointer: coarse), (max-width: 768px) {
+  html, body { justify-content: flex-start; padding-top: max(8px, env(safe-area-inset-top)); }
+  #touchControls { display: flex; }
+  #info { display: none; }
+  #gameCanvas { margin-top: 4px; }
+}
+</style>
+</head>
+<body>
+<canvas id="gameCanvas" width="1080" height="1080"></canvas>
+<div id="info">← → 移动 | Z 跳跃 | X 冻结/解冻角色 | R 重置</div>
+<div id="touchControls">
+  <div class="touch-side">
+    <div class="touch-btn" data-key="ArrowLeft">←</div>
+    <div class="touch-btn" data-key="ArrowRight">→</div>
+  </div>
+  <div class="touch-side">
+    <div class="touch-btn wide" data-key="KeyR">R</div>
+    <div class="touch-btn wide" data-key="KeyX">冻</div>
+    <div class="touch-btn jump" data-key="ArrowUp">跳</div>
+  </div>
+</div>
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// Auto-resize canvas display to fit viewport
+const SCALE = 1080 / 384;
+function resize() {
+  const isMobile = window.matchMedia('(pointer: coarse)').matches || window.innerWidth <= 768;
+  const safeTop = parseInt(getComputedStyle(document.documentElement).getPropertyValue('padding-top')) || 0;
+  const safeBot = parseInt(getComputedStyle(document.documentElement).getPropertyValue('padding-bottom')) || 0;
+  const controlsH = isMobile ? 82 : 0;
+  const pad = safeTop + safeBot + controlsH + 24;
+  const maxW = window.innerWidth - 16;
+  const maxH = window.innerHeight - pad;
+  const size = Math.max(180, Math.floor(Math.min(maxW, maxH)));
+  document.documentElement.style.setProperty('--canvas-size', size + 'px');
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 150));
+resize();
+setTimeout(resize, 300);
+
+// PICO-8 16-color palette
+const PAL = [
+  '#000000', '#1d2b53', '#7e2553', '#008751',
+  '#ab5236', '#5f574f', '#c2c3c7', '#fff1e8',
+  '#ff004d', '#ffa300', '#ffec27', '#00e436',
+  '#29adff', '#83769c', '#ff77a8', '#ffccaa'
+];
+
+// Each room is 24x11 tiles, displayed in split screen (top/bottom)
+const TILE = 16;
+const ROOM_COLS = 24;
+const ROOM_ROWS = 11;
+const ROOM_W = ROOM_COLS * TILE; // 384
+const ROOM_H = ROOM_ROWS * TILE; // 176
+const GRAVITY = 0.35;
+const JUMP_FORCE = -6.8;
+const MOVE_SPEED = 1.8;
+
+let gameState = 'title';
+let currentLevel = 0;
+let frameCount = 0;
+let deathTimer = 0;
+let particles = [];
+let screenShake = 0;
+let collectedStars = 0;
+let totalStars = 0;
+
+// Input
+const keys = {};
+const keysJustPressed = {};
+document.addEventListener('keydown', e => {
+  if (!keys[e.code]) keysJustPressed[e.code] = true;
+  keys[e.code] = true;
+  e.preventDefault();
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+function justPressed(code) {
+  const v = keysJustPressed[code];
+  keysJustPressed[code] = false;
+  return v;
+}
+
+// Character class
+class Bird {
+  constructor(x, y, color, roomIdx) {
+    this.spawnX = x * TILE + 3;
+    this.spawnY = y * TILE;
+    this.x = this.spawnX;
+    this.y = this.spawnY;
+    this.vx = 0;
+    this.vy = 0;
+    this.w = 10;
+    this.h = 14;
+    this.color = color;
+    this.room = roomIdx;
+    this.onGround = false;
+    this.alive = true;
+    this.frozen = false; // X toggles this
+    this.facing = 1;
+    this.animFrame = 0;
+    this.atExit = false;
+  }
+  reset() {
+    this.x = this.spawnX;
+    this.y = this.spawnY;
+    this.vx = 0;
+    this.vy = 0;
+    this.onGround = false;
+    this.alive = true;
+    this.frozen = false;
+    this.facing = 1;
+    this.animFrame = 0;
+    this.atExit = false;
+  }
+}
+
+// Level definitions
+// Each level has 2 rooms, each room is a 24x11 tile grid
+// Tiles: 0=air, 1=solid, 2=spike_up, 3=spike_down, 4=platform, 5=star, 7=exit
+const levels = [];
+
+function makeRoom() {
+  const r = [];
+  for (let y = 0; y < ROOM_ROWS; y++) {
+    r[y] = [];
+    for (let x = 0; x < ROOM_COLS; x++) r[y][x] = 0;
+  }
+  return r;
+}
+
+function setTiles(room, x, y, w, h, t) {
+  for (let j = y; j < y + h && j < ROOM_ROWS; j++)
+    for (let i = x; i < x + w && i < ROOM_COLS; i++)
+      if (i >= 0 && j >= 0) room[j][i] = t;
+}
+
+// --- Level 0: Tutorial ---
+(function() {
+  const r0 = makeRoom();
+  const r1 = makeRoom();
+  // Room 0 (top) - simple flat ground with platforms
+  setTiles(r0, 0, 10, 24, 1, 1); // floor
+  setTiles(r0, 0, 0, 1, 11, 1);  // left wall
+  setTiles(r0, 23, 0, 1, 11, 1); // right wall
+  setTiles(r0, 6, 7, 3, 1, 4);   // platform
+  setTiles(r0, 12, 7, 3, 1, 4);  // platform
+  setTiles(r0, 18, 7, 3, 1, 4);  // platform
+  r0[6][7] = 5;  // star on platform
+  r0[6][13] = 5; // star
+  r0[9][21] = 7; // exit
+
+  // Room 1 (bottom) - same layout but with spikes in middle
+  setTiles(r1, 0, 10, 24, 1, 1);
+  setTiles(r1, 0, 0, 1, 11, 1);
+  setTiles(r1, 23, 0, 1, 11, 1);
+  setTiles(r1, 6, 7, 3, 1, 4);
+  setTiles(r1, 12, 7, 3, 1, 4);
+  setTiles(r1, 18, 7, 3, 1, 4);
+  setTiles(r1, 9, 9, 3, 1, 2);   // spikes!
+  setTiles(r1, 15, 9, 2, 1, 2);  // more spikes
+  r1[6][19] = 5;
+  r1[9][21] = 7; // exit
+
+  levels.push({
+    name: '初见',
+    rooms: [r0, r1],
+    birds: [
+      {x: 2, y: 8, color: 8, room: 0},  // pink bird top
+      {x: 2, y: 8, color: 12, room: 1}   // blue bird bottom
+    ]
+  });
+})();
+
+// --- Level 1: 分歧 ---
+(function() {
+  const r0 = makeRoom();
+  const r1 = makeRoom();
+  // Room 0 - staircase right
+  setTiles(r0, 0, 10, 24, 1, 1);
+  setTiles(r0, 0, 0, 1, 11, 1);
+  setTiles(r0, 23, 0, 1, 11, 1);
+  setTiles(r0, 5, 8, 3, 1, 4);
+  setTiles(r0, 10, 6, 3, 1, 4);
+  setTiles(r0, 16, 4, 3, 1, 4);
+  setTiles(r0, 20, 7, 2, 1, 4);
+  r0[5][11] = 5;
+  r0[3][17] = 5;
+  r0[9][21] = 7;
+
+  // Room 1 - staircase right but with spikes below platforms
+  setTiles(r1, 0, 10, 24, 1, 1);
+  setTiles(r1, 0, 0, 1, 11, 1);
+  setTiles(r1, 23, 0, 1, 11, 1);
+  setTiles(r1, 5, 8, 3, 1, 4);
+  setTiles(r1, 10, 6, 3, 1, 4);
+  setTiles(r1, 16, 8, 3, 1, 4);
+  setTiles(r1, 20, 6, 2, 1, 4);
+  setTiles(r1, 8, 9, 2, 1, 2);  // spikes
+  setTiles(r1, 14, 9, 2, 1, 2); // spikes
+  r1[5][6] = 5;
+  r1[9][21] = 7;
+
+  levels.push({
+    name: '分歧',
+    rooms: [r0, r1],
+    birds: [
+      {x: 2, y: 8, color: 8, room: 0},
+      {x: 2, y: 8, color: 12, room: 1}
+    ]
+  });
+})();
+
+// --- Level 2: 冻结 (teaches freeze mechanic) ---
+(function() {
+  const r0 = makeRoom();
+  const r1 = makeRoom();
+  // Room 0 - need to go RIGHT
+  setTiles(r0, 0, 10, 24, 1, 1);
+  setTiles(r0, 0, 0, 1, 11, 1);
+  setTiles(r0, 23, 0, 1, 11, 1);
+  setTiles(r0, 5, 7, 3, 1, 4);
+  setTiles(r0, 10, 5, 3, 1, 4);
+  setTiles(r0, 16, 7, 3, 1, 4);
+  setTiles(r0, 19, 9, 3, 1, 2); // spikes near exit - must jump over
+  r0[4][11] = 5;
+  r0[9][21] = 7;
+
+  // Room 1 - going RIGHT has spikes, must FREEZE then navigate separately
+  setTiles(r1, 0, 10, 24, 1, 1);
+  setTiles(r1, 0, 0, 1, 11, 1);
+  setTiles(r1, 23, 0, 1, 11, 1);
+  setTiles(r1, 5, 7, 3, 1, 4);
+  setTiles(r1, 11, 9, 4, 1, 2); // big spike gap
+  setTiles(r1, 10, 5, 4, 1, 4); // platform over spikes
+  setTiles(r1, 16, 7, 3, 1, 4);
+  r1[4][6] = 5;  // star above first platform
+  r1[4][11] = 5; // star on top of high platform (safe to reach)
+  r1[9][21] = 7;
+
+  levels.push({
+    name: '冻结',
+    rooms: [r0, r1],
+    birds: [
+      {x: 2, y: 8, color: 8, room: 0},
+      {x: 2, y: 8, color: 12, room: 1}
+    ]
+  });
+})();
+
+// --- Level 3: 高低 ---
+(function() {
+  const r0 = makeRoom();
+  const r1 = makeRoom();
+  // Room 0 - platforms going up-right
+  setTiles(r0, 0, 10, 24, 1, 1);
+  setTiles(r0, 0, 0, 1, 11, 1);
+  setTiles(r0, 23, 0, 1, 11, 1);
+  setTiles(r0, 4, 8, 2, 1, 4);
+  setTiles(r0, 8, 6, 2, 1, 4);
+  setTiles(r0, 12, 4, 2, 1, 4);
+  setTiles(r0, 16, 6, 3, 1, 4);
+  setTiles(r0, 20, 4, 2, 1, 4);
+  setTiles(r0, 6, 9, 2, 1, 2);
+  setTiles(r0, 10, 9, 2, 1, 2);
+  r0[5][5] = 5;
+  r0[3][13] = 5;
+  r0[3][21] = 7;
+
+  // Room 1 - platforms going up-right but different timing
+  setTiles(r1, 0, 10, 24, 1, 1);
+  setTiles(r1, 0, 0, 1, 11, 1);
+  setTiles(r1, 23, 0, 1, 11, 1);
+  setTiles(r1, 4, 7, 3, 1, 4);
+  setTiles(r1, 9, 5, 2, 1, 4);
+  setTiles(r1, 13, 7, 2, 1, 4);
+  setTiles(r1, 17, 5, 2, 1, 4);
+  setTiles(r1, 20, 7, 2, 1, 4);
+  setTiles(r1, 7, 9, 2, 1, 2);
+  setTiles(r1, 15, 9, 2, 1, 2);
+  r1[4][10] = 5;
+  r1[6][21] = 7;
+
+  levels.push({
+    name: '高低',
+    rooms: [r0, r1],
+    birds: [
+      {x: 2, y: 8, color: 8, room: 0},
+      {x: 2, y: 8, color: 12, room: 1}
+    ]
+  });
+})();
+
+// --- Level 4: 合流 (3 characters) ---
+(function() {
+  const r0 = makeRoom();
+  const r1 = makeRoom();
+  // Room 0 - two birds
+  setTiles(r0, 0, 10, 24, 1, 1);
+  setTiles(r0, 0, 0, 1, 11, 1);
+  setTiles(r0, 23, 0, 1, 11, 1);
+  setTiles(r0, 5, 7, 2, 1, 4);
+  setTiles(r0, 9, 5, 2, 1, 4);
+  setTiles(r0, 14, 7, 2, 1, 4);
+  setTiles(r0, 18, 5, 3, 1, 4);
+  setTiles(r0, 7, 9, 2, 1, 2);
+  setTiles(r0, 12, 9, 2, 1, 2);
+  setTiles(r0, 16, 9, 2, 1, 2);
+  r0[4][10] = 5;
+  r0[4][19] = 5;
+  r0[9][21] = 7;
+
+  // Room 1 - one bird, different obstacles
+  setTiles(r1, 0, 10, 24, 1, 1);
+  setTiles(r1, 0, 0, 1, 11, 1);
+  setTiles(r1, 23, 0, 1, 11, 1);
+  setTiles(r1, 4, 7, 3, 1, 4);
+  setTiles(r1, 9, 5, 3, 1, 4);
+  setTiles(r1, 14, 3, 2, 1, 4);
+  setTiles(r1, 18, 5, 3, 1, 4);
+  setTiles(r1, 6, 9, 3, 1, 2);
+  setTiles(r1, 12, 9, 2, 1, 2);
+  setTiles(r1, 17, 9, 1, 1, 2);
+  r1[2][15] = 5;
+  r1[4][20] = 7;
+
+  levels.push({
+    name: '合流',
+    rooms: [r0, r1],
+    birds: [
+      {x: 2, y: 8, color: 8, room: 0},
+      {x: 20, y: 8, color: 11, room: 0},
+      {x: 2, y: 8, color: 12, room: 1}
+    ]
+  });
+})();
+
+// Game objects
+let birds = [];
+let activeIdx = 0;
+let rooms = [];
+
+function loadLevel(idx) {
+  if (idx >= levels.length) {
+    gameState = 'win';
+    return;
+  }
+  currentLevel = idx;
+  const lv = levels[idx];
+  rooms = lv.rooms.map(r => r.map(row => [...row]));
+  birds = lv.birds.map(b => new Bird(b.x, b.y, b.color, b.room));
+  activeIdx = 0;
+  collectedStars = 0;
+  totalStars = 0;
+  rooms.forEach(room => {
+    room.forEach(row => {
+      row.forEach(t => { if (t === 5) totalStars++; });
+    });
+  });
+  gameState = 'play';
+  deathTimer = 0;
+  screenShake = 0;
+  particles = [];
+}
+
+// Tile collision helpers (per-room)
+function getTileInRoom(room, px, py) {
+  const tx = Math.floor(px / TILE);
+  const ty = Math.floor(py / TILE);
+  if (tx < 0 || tx >= ROOM_COLS || ty < 0 || ty >= ROOM_ROWS) return 1;
+  return room[ty][tx];
+}
+
+function isSolid(room, px, py) {
+  return getTileInRoom(room, px, py) === 1;
+}
+
+function isSpike(room, px, py) {
+  const t = getTileInRoom(room, px, py);
+  return t === 2 || t === 3;
+}
+
+function isPlatformTile(room, px, py) {
+  return getTileInRoom(room, px, py) === 4;
+}
+
+function collide(bird, room) {
+  // Horizontal
+  if (bird.vx > 0) {
+    if (isSolid(room, bird.x + bird.w, bird.y + 2) || isSolid(room, bird.x + bird.w, bird.y + bird.h - 1)) {
+      bird.x = Math.floor((bird.x + bird.w) / TILE) * TILE - bird.w - 0.1;
+      bird.vx = 0;
+    }
+  } else if (bird.vx < 0) {
+    if (isSolid(room, bird.x, bird.y + 2) || isSolid(room, bird.x, bird.y + bird.h - 1)) {
+      bird.x = Math.ceil(bird.x / TILE) * TILE + 0.1;
+      bird.vx = 0;
+    }
+  }
+
+  // Vertical
+  bird.onGround = false;
+  if (bird.vy > 0) {
+    const by = bird.y + bird.h;
+    if (isSolid(room, bird.x + 1, by) || isSolid(room, bird.x + bird.w - 1, by)) {
+      bird.y = Math.floor(by / TILE) * TILE - bird.h;
+      bird.vy = 0;
+      bird.onGround = true;
+    } else {
+      // One-way platforms
+      const tx1 = Math.floor((bird.x + 1) / TILE);
+      const tx2 = Math.floor((bird.x + bird.w - 1) / TILE);
+      const ty = Math.floor(by / TILE);
+      if (ty >= 0 && ty < ROOM_ROWS) {
+        const onPlat = (tx1 >= 0 && tx1 < ROOM_COLS && room[ty][tx1] === 4) ||
+                       (tx2 >= 0 && tx2 < ROOM_COLS && room[ty][tx2] === 4);
+        if (onPlat) {
+          const platTop = ty * TILE;
+          if (bird.y + bird.h - bird.vy <= platTop + 1) {
+            bird.y = platTop - bird.h;
+            bird.vy = 0;
+            bird.onGround = true;
+          }
+        }
+      }
+    }
+  } else if (bird.vy < 0) {
+    if (isSolid(room, bird.x + 1, bird.y) || isSolid(room, bird.x + bird.w - 1, bird.y)) {
+      bird.y = Math.ceil(bird.y / TILE) * TILE;
+      bird.vy = 0;
+    }
+  }
+}
+
+function checkDeath(bird, room) {
+  // Check multiple points on the bird for spike collision
+  const points = [
+    [bird.x + bird.w / 2, bird.y + bird.h],      // bottom center
+    [bird.x + 2, bird.y + bird.h],                // bottom left
+    [bird.x + bird.w - 2, bird.y + bird.h],       // bottom right
+    [bird.x + bird.w / 2, bird.y + bird.h - 3],   // slightly above bottom
+  ];
+  for (const [px, py] of points) {
+    if (isSpike(room, px, py)) return true;
+  }
+  if (bird.y > ROOM_ROWS * TILE + 32) return true;
+  return false;
+}
+
+function checkStar(bird, room, roomIdx) {
+  const tx = Math.floor((bird.x + bird.w / 2) / TILE);
+  const ty = Math.floor((bird.y + bird.h / 2) / TILE);
+  if (tx >= 0 && tx < ROOM_COLS && ty >= 0 && ty < ROOM_ROWS) {
+    if (rooms[roomIdx][ty][tx] === 5) {
+      rooms[roomIdx][ty][tx] = 0;
+      collectedStars++;
+      for (let i = 0; i < 8; i++) {
+        particles.push({
+          x: tx * TILE + 8, y: ty * TILE + 8, roomIdx,
+          vx: (Math.random() - 0.5) * 4, vy: (Math.random() - 0.5) * 4,
+          life: 30, color: 10
+        });
+      }
+    }
+  }
+}
+
+function checkExit(bird, room) {
+  const tx = Math.floor((bird.x + bird.w / 2) / TILE);
+  const ty = Math.floor((bird.y + bird.h / 2) / TILE);
+  if (tx >= 0 && tx < ROOM_COLS && ty >= 0 && ty < ROOM_ROWS) {
+    return room[ty][tx] === 7;
+  }
+  return false;
+}
+
+// --- Update ---
+function update() {
+  frameCount++;
+
+  if (gameState === 'title') {
+    if (justPressed('KeyZ') || justPressed('Space') || justPressed('Enter')) loadLevel(0);
+    return;
+  }
+  if (gameState === 'win') {
+    if (justPressed('KeyZ') || justPressed('Space')) gameState = 'title';
+    return;
+  }
+  if (gameState === 'dead') {
+    deathTimer++;
+    if (deathTimer > 50) loadLevel(currentLevel);
+    return;
+  }
+
+  // Reset level
+  if (justPressed('KeyR')) { loadLevel(currentLevel); return; }
+
+  // Toggle freeze on active bird
+  if (justPressed('KeyX')) {
+    // Cycle to next bird and toggle freeze
+    const cur = birds[activeIdx];
+    cur.frozen = !cur.frozen;
+    if (cur.frozen) {
+      // Frozen - emit ice particles
+      for (let i = 0; i < 5; i++) {
+        particles.push({
+          x: cur.x + 5, y: cur.y + 5, roomIdx: cur.room,
+          vx: (Math.random() - 0.5) * 2, vy: -Math.random() * 2,
+          life: 20, color: 12
+        });
+      }
+    }
+    // Move active to next bird
+    activeIdx = (activeIdx + 1) % birds.length;
+  }
+
+  // Movement input
+  const moveL = keys['ArrowLeft'] || keys['KeyA'];
+  const moveR = keys['ArrowRight'] || keys['KeyD'];
+  const jump = justPressed('ArrowUp') || justPressed('KeyW') || justPressed('KeyZ');
+
+  // Update all non-frozen birds
+  birds.forEach((bird, idx) => {
+    if (!bird.alive || bird.frozen) return;
+
+    if (moveL) {
+      bird.vx = -MOVE_SPEED;
+      bird.facing = -1;
+      bird.animFrame += 0.15;
+    } else if (moveR) {
+      bird.vx = MOVE_SPEED;
+      bird.facing = 1;
+      bird.animFrame += 0.15;
+    } else {
+      bird.vx = 0;
+    }
+
+    if (jump && bird.onGround) {
+      bird.vy = JUMP_FORCE;
+      bird.onGround = false;
+    }
+  });
+
+  // Physics for ALL alive birds (including frozen - they just don't get input)
+  birds.forEach((bird, idx) => {
+    if (!bird.alive) return;
+    const room = rooms[bird.room];
+
+    if (!bird.frozen) {
+      bird.vy += GRAVITY;
+      if (bird.vy > 7) bird.vy = 7;
+      bird.x += bird.vx;
+      bird.y += bird.vy;
+      collide(bird, room);
+    }
+
+    // Check star
+    checkStar(bird, room, bird.room);
+
+    // Check death
+    if (!bird.frozen && checkDeath(bird, room)) {
+      bird.alive = false;
+      screenShake = 8;
+      for (let i = 0; i < 12; i++) {
+        particles.push({
+          x: bird.x + 5, y: bird.y + 7, roomIdx: bird.room,
+          vx: (Math.random() - 0.5) * 5, vy: (Math.random() - 0.5) * 5,
+          life: 35, color: bird.color
+        });
+      }
+      gameState = 'dead';
+      deathTimer = 0;
+    }
+
+    // Check exit
+    bird.atExit = checkExit(bird, room);
+  });
+
+  // Win condition: all alive birds at exit
+  if (birds.every(b => !b.alive || b.atExit)) {
+    // Add celebration particles
+    for (let i = 0; i < 20; i++) {
+      particles.push({
+        x: 192, y: 96, roomIdx: 0,
+        vx: (Math.random() - 0.5) * 6, vy: (Math.random() - 0.5) * 4,
+        life: 45, color: [8, 9, 10, 11, 12][i % 5]
+      });
+    }
+    loadLevel(currentLevel + 1);
+  }
+
+  // Particles
+  particles = particles.filter(p => {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.1;
+    p.life--;
+    return p.life > 0;
+  });
+
+  if (screenShake > 0) screenShake--;
+}
+
+// --- Drawing ---
+function drawTileAt(x, y, tile) {
+  const px = x * TILE;
+  const py = y * TILE;
+
+  switch (tile) {
+    case 1: // Solid
+      ctx.fillStyle = PAL[4];
+      ctx.fillRect(px, py, TILE, TILE);
+      ctx.fillStyle = PAL[3];
+      ctx.fillRect(px, py, TILE, 3);
+      ctx.fillStyle = PAL[11];
+      if ((x + y) % 3 === 0) ctx.fillRect(px + 3, py + 1, 2, 1);
+      if ((x + y) % 4 === 1) ctx.fillRect(px + 10, py + 1, 2, 1);
+      break;
+
+    case 2: // Spike up
+      ctx.fillStyle = PAL[7];
+      for (let i = 0; i < 3; i++) {
+        const sx = px + i * 5 + 1;
+        ctx.beginPath();
+        ctx.moveTo(sx, py + TILE);
+        ctx.lineTo(sx + 2.5, py + 3);
+        ctx.lineTo(sx + 5, py + TILE);
+        ctx.fill();
+      }
+      ctx.fillStyle = PAL[8];
+      for (let i = 0; i < 3; i++) {
+        ctx.fillRect(px + i * 5 + 3, py + 3, 1, 3);
+      }
+      break;
+
+    case 4: // Platform
+      ctx.fillStyle = PAL[6];
+      ctx.fillRect(px, py, TILE, 2);
+      ctx.fillStyle = PAL[5];
+      ctx.fillRect(px, py + 2, TILE, 4);
+      ctx.fillStyle = PAL[13];
+      ctx.fillRect(px + 2, py + 3, 2, 1);
+      ctx.fillRect(px + 8, py + 3, 2, 1);
+      ctx.fillRect(px + 13, py + 3, 2, 1);
+      break;
+
+    case 5: // Star
+      const bob = Math.sin(frameCount * 0.08 + x * 2) * 2;
+      ctx.fillStyle = PAL[10];
+      ctx.fillRect(px + 5, py + 6 + bob, 6, 4);
+      ctx.fillRect(px + 7, py + 4 + bob, 2, 8);
+      ctx.fillStyle = PAL[9];
+      ctx.fillRect(px + 7, py + 7 + bob, 2, 2);
+      break;
+
+    case 7: // Exit flag
+      const wave = Math.sin(frameCount * 0.06 + x) * 1.5;
+      ctx.fillStyle = PAL[5];
+      ctx.fillRect(px + 7, py + 2, 2, TILE - 2);
+      ctx.fillStyle = PAL[11];
+      ctx.fillRect(px + 9, py + 2 + wave, 6, 6);
+      ctx.fillStyle = PAL[3];
+      ctx.fillRect(px + 9, py + 5 + wave, 6, 2);
+      // Base
+      ctx.fillStyle = PAL[5];
+      ctx.fillRect(px + 4, py + TILE - 3, 8, 3);
+      break;
+  }
+}
+
+function drawBird(bird, offsetY) {
+  if (!bird.alive) return;
+  const x = Math.floor(bird.x);
+  const y = Math.floor(bird.y) + offsetY;
+  const f = bird.facing;
+
+  // Frozen effect
+  if (bird.frozen) {
+    ctx.globalAlpha = 0.5 + Math.sin(frameCount * 0.1) * 0.2;
+    // Ice outline
+    ctx.fillStyle = PAL[12];
+    ctx.fillRect(x - 1, y - 1, bird.w + 2, bird.h + 4);
+  }
+
+  // Body
+  ctx.fillStyle = PAL[bird.color];
+  ctx.fillRect(x + 1, y + 3, 8, 6);
+
+  // Head
+  ctx.fillRect(x + (f > 0 ? 5 : 0), y, 5, 5);
+
+  // Eye
+  ctx.fillStyle = PAL[7];
+  ctx.fillRect(x + (f > 0 ? 7 : 1), y + 1, 2, 2);
+  ctx.fillStyle = PAL[0];
+  ctx.fillRect(x + (f > 0 ? 8 : 1), y + 2, 1, 1);
+
+  // Beak
+  ctx.fillStyle = PAL[9];
+  ctx.fillRect(x + (f > 0 ? 10 : -2), y + 3, 2, 1);
+
+  // Legs
+  ctx.fillStyle = PAL[9];
+  const legAnim = bird.frozen ? 0 : Math.sin(bird.animFrame * 2) * 2;
+  ctx.fillRect(x + 3, y + 9, 2, 5 + (bird.onGround ? legAnim : 0));
+  ctx.fillRect(x + 6, y + 9, 2, 5 - (bird.onGround ? legAnim : 0));
+
+  ctx.globalAlpha = 1;
+
+  // Active indicator
+  if (birds.indexOf(bird) === activeIdx) {
+    const ay = y - 8 + Math.sin(frameCount * 0.12) * 2;
+    ctx.fillStyle = PAL[10];
+    ctx.fillRect(x + 4, ay, 3, 3);
+    ctx.fillRect(x + 5, ay + 3, 1, 2);
+  }
+
+  // Frozen icon
+  if (bird.frozen) {
+    ctx.fillStyle = PAL[12];
+    ctx.font = '8px monospace';
+    ctx.fillText('❄', x + 1, y - 2);
+  }
+}
+
+function drawRoom(roomIdx, offsetY) {
+  const room = rooms[roomIdx];
+  if (!room) return;
+
+  // Background
+  ctx.fillStyle = PAL[0];
+  ctx.fillRect(0, offsetY, ROOM_W, ROOM_H);
+
+  // Background decoration - faint city
+  ctx.fillStyle = PAL[1];
+  for (let i = 0; i < 5; i++) {
+    const bx = i * 80 + 10;
+    const bh = 20 + (i * 17 % 30);
+    ctx.fillRect(bx, offsetY + ROOM_H - bh - 16, 25, bh);
+  }
+
+  // Draw tiles
+  ctx.save();
+  ctx.translate(0, offsetY);
+  for (let y = 0; y < ROOM_ROWS; y++) {
+    for (let x = 0; x < ROOM_COLS; x++) {
+      if (room[y][x] !== 0) drawTileAt(x, y, room[y][x]);
+    }
+  }
+  ctx.restore();
+
+  // Draw birds in this room
+  birds.forEach(bird => {
+    if (bird.room === roomIdx) drawBird(bird, offsetY);
+  });
+
+  // Particles in this room
+  particles.forEach(p => {
+    if (p.roomIdx === roomIdx) {
+      ctx.fillStyle = PAL[p.color];
+      const size = p.life > 20 ? 3 : p.life > 10 ? 2 : 1;
+      ctx.fillRect(p.x, p.y + offsetY, size, size);
+    }
+  });
+}
+
+function drawSplitUI() {
+  // Divider between rooms
+  ctx.fillStyle = PAL[8];
+  ctx.fillRect(0, ROOM_H + 14, ROOM_W, 2);
+
+  // Top bar
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(0, 0, ROOM_W, 14);
+
+  ctx.font = '10px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = PAL[7];
+  ctx.fillText(`LV.${currentLevel + 1}  ${levels[currentLevel].name}`, 4, 10);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PAL[10];
+  ctx.fillText(`★ ${collectedStars}/${totalStars}`, 192, 10);
+
+  ctx.textAlign = 'right';
+  // Show frozen state
+  let stateStr = '';
+  birds.forEach((b, i) => {
+    const marker = i === activeIdx ? '▶' : (b.frozen ? '■' : '○');
+    stateStr += marker;
+  });
+  ctx.fillStyle = PAL[14];
+  ctx.fillText(stateStr, 380, 10);
+
+  // Middle bar
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, ROOM_H + 14, ROOM_W, 16);
+  ctx.fillStyle = PAL[6];
+  ctx.font = '9px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('X: 冻结/解冻当前角色(▶) ─ 冻结后该角色不动', 192, ROOM_H + 25);
+}
+
+function drawTitle() {
+  ctx.fillStyle = PAL[0];
+  ctx.fillRect(0, 0, 384, 384);
+
+  // Stars
+  for (let i = 0; i < 50; i++) {
+    const sx = (i * 137 + frameCount * 0.2) % 384;
+    const sy = (i * 97) % 384;
+    ctx.fillStyle = PAL[[6, 7, 12][i % 3]];
+    ctx.fillRect(sx, sy, i % 5 === 0 ? 2 : 1, 1);
+  }
+
+  // Title
+  ctx.fillStyle = PAL[8];
+  ctx.font = 'bold 32px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('走走停停', 192, 120);
+
+  ctx.fillStyle = PAL[14];
+  ctx.font = '13px monospace';
+  ctx.fillText('Stop & Go', 192, 145);
+
+  // Decorative birds
+  const by = 175 + Math.sin(frameCount * 0.04) * 3;
+  drawDecoBird(150, by, 8);
+  drawDecoBird(200, by + 3, 12);
+  drawDecoBird(175, by - 5, 11);
+
+  ctx.fillStyle = PAL[6];
+  ctx.font = '11px monospace';
+  ctx.fillText('多角色同步操控的平台解谜', 192, 220);
+  ctx.fillText('按 X 冻结角色，让它停下来', 192, 240);
+
+  const blink = Math.sin(frameCount * 0.07) > 0;
+  ctx.fillStyle = PAL[7];
+  if (blink) ctx.fillText('按 Z 或 空格 开始', 192, 290);
+
+  ctx.fillStyle = PAL[5];
+  ctx.font = '10px monospace';
+  ctx.fillText('← → 移动 · Z 跳跃 · X 冻结/切换 · R 重置', 192, 340);
+
+  ctx.fillStyle = PAL[1];
+  ctx.font = '9px monospace';
+  ctx.fillText('灵感来源：Marujoa - 走走停停(PICO-8)', 192, 370);
+}
+
+function drawDecoBird(x, y, color) {
+  ctx.fillStyle = PAL[color];
+  ctx.fillRect(x, y + 3, 8, 6);
+  ctx.fillRect(x + 5, y, 5, 5);
+  ctx.fillStyle = PAL[7];
+  ctx.fillRect(x + 7, y + 1, 2, 2);
+  ctx.fillStyle = PAL[9];
+  ctx.fillRect(x + 10, y + 3, 2, 1);
+  ctx.fillRect(x + 2, y + 9, 2, 5);
+  ctx.fillRect(x + 5, y + 9, 2, 5);
+}
+
+function drawWin() {
+  ctx.fillStyle = PAL[0];
+  ctx.fillRect(0, 0, 384, 384);
+
+  for (let i = 0; i < 30; i++) {
+    const a = (i / 30) * Math.PI * 2 + frameCount * 0.015;
+    const r = 60 + Math.sin(frameCount * 0.04 + i) * 25;
+    ctx.fillStyle = PAL[[8, 9, 10, 11, 12, 14][i % 6]];
+    ctx.fillRect(192 + Math.cos(a) * r, 180 + Math.sin(a) * r, 4, 4);
+  }
+
+  ctx.fillStyle = PAL[10];
+  ctx.font = 'bold 26px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('通关！', 192, 160);
+
+  ctx.fillStyle = PAL[7];
+  ctx.font = '13px monospace';
+  ctx.fillText('所有火烈鸟都安全到家了', 192, 200);
+
+  ctx.fillStyle = PAL[6];
+  ctx.font = '11px monospace';
+  const blink = Math.sin(frameCount * 0.07) > 0;
+  if (blink) ctx.fillText('按 Z 返回标题', 192, 280);
+}
+
+function draw() {
+  ctx.save();
+  ctx.scale(SCALE, SCALE);
+
+  if (gameState === 'title') { drawTitle(); ctx.restore(); return; }
+  if (gameState === 'win') { drawWin(); ctx.restore(); return; }
+
+  ctx.save();
+  if (screenShake > 0) {
+    ctx.translate((Math.random() - 0.5) * screenShake, (Math.random() - 0.5) * screenShake);
+  }
+
+  // Draw two rooms split screen
+  drawRoom(0, 16); // top room starts after top bar
+  drawRoom(1, ROOM_H + 32); // bottom room after divider
+
+  ctx.restore();
+
+  drawSplitUI();
+
+  // Death overlay
+  if (gameState === 'dead') {
+    ctx.fillStyle = `rgba(29, 43, 83, ${Math.min(deathTimer / 40, 0.7)})`;
+    ctx.fillRect(0, 0, 384, 384);
+    if (deathTimer > 20) {
+      ctx.fillStyle = PAL[8];
+      ctx.font = '14px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('碰到尖刺了！', 192, 192);
+    }
+  }
+
+  ctx.restore();
+}
+
+// --- Touch controls ---
+const touchBtns = document.querySelectorAll('.touch-btn');
+const touchState = {};
+
+function handleTouchStart(e) {
+  e.preventDefault();
+  const key = e.currentTarget.dataset.key;
+  if (!keys[key]) keysJustPressed[key] = true;
+  keys[key] = true;
+  touchState[key] = true;
+  e.currentTarget.classList.add('active');
+}
+
+function handleTouchEnd(e) {
+  e.preventDefault();
+  const key = e.currentTarget.dataset.key;
+  keys[key] = false;
+  touchState[key] = false;
+  e.currentTarget.classList.remove('active');
+}
+
+touchBtns.forEach(btn => {
+  btn.addEventListener('touchstart', handleTouchStart, {passive: false});
+  btn.addEventListener('touchend', handleTouchEnd, {passive: false});
+  btn.addEventListener('touchcancel', handleTouchEnd, {passive: false});
+});
+
+// Prevent iOS scroll/bounce
+document.addEventListener('touchmove', e => e.preventDefault(), {passive: false});
+
+// Tap canvas to start (for title/win screens)
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (gameState === 'title' || gameState === 'win') {
+    keysJustPressed['Space'] = true;
+    keys['Space'] = true;
+    setTimeout(() => { keys['Space'] = false; }, 50);
+  }
+}, {passive: false});
+
+// --- Main loop ---
+function loop() {
+  update();
+  draw();
+  Object.keys(keysJustPressed).forEach(k => keysJustPressed[k] = false);
+  requestAnimationFrame(loop);
+}
+
+loop();
+</script>
+</body>
+</html>
